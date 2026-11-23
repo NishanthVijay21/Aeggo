@@ -61,3 +61,38 @@ async def send_location_request(pnid: str, to: str, text: str) -> dict:
             "action": {"name": "send_location"},
         },
     })
+async def send_list(pnid: str, to: str, text: str, button_label: str,
+                    rows: list[dict], section_title: str = "Menu") -> dict:
+    """rows = [{"id", "title" (max 24), "description" (max 72)}], max 10 rows total."""
+    return await _post(pnid, {
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "list",
+            "body": {"text": text},
+            "action": {
+                "button": button_label[:20],
+                "sections": [{"title": section_title[:24], "rows": rows}],
+            },
+        },
+    })
+async def upload_media(pnid: str, data: bytes, mime: str = "image/png",
+                       filename: str = "qr.png") -> str:
+    """Uploads a file to WhatsApp and returns its media id (no public hosting needed)."""
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(
+            f"{BASE}/{pnid}/media",
+            headers=HEADERS,
+            data={"messaging_product": "whatsapp", "type": mime},
+            files={"file": (filename, data, mime)},
+        )
+        r.raise_for_status()
+        return r.json()["id"]
+
+
+async def send_image(pnid: str, to: str, media_id: str, caption: str = "") -> dict:
+    return await _post(pnid, {
+        "to": to,
+        "type": "image",
+        "image": {"id": media_id, "caption": caption[:1024]},
+    })

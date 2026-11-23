@@ -1,14 +1,25 @@
+"""Conversation flow.
+Onboarding : ASK_LOCATION -> CONFIRM_LOCATION -> ASK_NAME -> READY
+Food       : FOOD_MENU -> FOOD_QTY -> FOOD_CART -> FOOD_CONFIRM -> AWAIT_PAYMENT -> READY
+After payment, status updates and notifications are driven by orders.py.
+"""
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import db
 import geo
+import orders
+import payments
 import whatsapp as wa
+from config import settings
+from payments import inr
 
 log = logging.getLogger("wa-bot")
 
 GREETINGS = {"hi", "hii", "hello", "hey", "hai", "namaste", "start", "restart"}
+TRACK_WORDS = {"track", "track order", "order status", "status", "where is my order"}
 
 SERVICES = [
     ("svc_food", "Food Delivery"),
@@ -16,13 +27,21 @@ SERVICES = [
     ("svc_auditorium", "Auditorium Booking"),
 ]
 
+PAY_BUTTONS = [
+    ("pay_check", "Check payment"),
+    ("pay_resend", "Resend QR"),
+    ("pay_cancel", "Cancel order"),
+]
+
+MAX_QTY = 20
+
 
 @dataclass
 class Ctx:
     business: dict
     customer: dict
     conv: dict
-    to: str            
+    to: str
     state: str
     context: dict
 
@@ -31,7 +50,9 @@ class Ctx:
         return self.business["wa_phone_number_id"]
 
 
-
+# =====================================================================
+# Parsing + outbound helpers
+# =====================================================================
 def parse(msg: dict) -> dict:
     t = msg.get("type")
     out = {"kind": t, "text": None, "button_id": None, "lat": None, "lng": None, "body": None}
@@ -50,7 +71,6 @@ def parse(msg: dict) -> dict:
     return out
 
 
-# ---------- outbound helpers (send + log) ----------
 async def _log_out(ctx: Ctx, resp: dict, msg_type: str, body: str):
     wa_id = (resp.get("messages") or [{}])[0].get("id")
     await db.log_message(ctx.conv["id"], wa_id, "out", msg_type, body, resp)
@@ -61,11 +81,16 @@ async def say(ctx: Ctx, text: str):
 
 
 async def buttons(ctx: Ctx, text: str, btns: list[tuple[str, str]]):
+    text = text[:1024]   # WhatsApp limit for button message bodies
     await _log_out(ctx, await wa.send_buttons(ctx.pnid, ctx.to, text, btns), "button", text)
 
 
 async def ask_location(ctx: Ctx, text: str):
     await _log_out(ctx, await wa.send_location_request(ctx.pnid, ctx.to, text), "location_request", text)
+
+
+async def send_list(ctx: Ctx, text: str, button_label: str, rows: list[dict]):
+    await _log_out(ctx, await wa.send_list(ctx.pnid, ctx.to, text, button_label, rows), "list", text)
 
 
 async def go(ctx: Ctx, state: str, **context_updates):
@@ -78,13 +103,14 @@ def is_greeting(m: dict) -> bool:
     return m["kind"] == "text" and m["text"].lower().strip("!. ") in GREETINGS
 
 
-# ---------- entry point ----------
+# =====================================================================
+# Entry point
+# =====================================================================
 async def handle_message(business, wa_phone: str, msg: dict, profile_name: str | None):
     customer = await db.get_or_create_customer(business["id"], wa_phone)
     conv = await db.get_or_create_conversation(business["id"], customer["id"])
     m = parse(msg)
 
-    # dedupe: WhatsApp may retry the same webhook
     is_new = await db.log_message(
         conv["id"], msg["id"], "in", msg.get("type", "text"), m["body"], msg
     )
@@ -95,20 +121,72 @@ async def handle_message(business, wa_phone: str, msg: dict, profile_name: str |
               conv["state"], dict(conv["context"] or {}))
     ctx.context["profile_name"] = profile_name
 
+    # Tracking works from any state except early onboarding, and never changes the state
+    bid = m["button_id"] or ""
+    wants_track = bid.startswith("track_") or (
+        m["kind"] == "text" and m["text"].lower().strip("?!. ") in TRACK_WORDS
+    )
+    if wants_track and ctx.state not in ("ASK_LOCATION", "CONFIRM_LOCATION", "ASK_NAME"):
+        return await send_tracking(ctx, bid.removeprefix("track_") if bid.startswith("track_") else None)
+
+    # From anywhere in the food flow, "Hi" or a service button goes back to services
+    if ctx.state.startswith("FOOD_") and (is_greeting(m) or bid.startswith("svc_")):
+        await go(ctx, "READY")
+
     handler = {
         "ASK_LOCATION": on_ask_location,
         "CONFIRM_LOCATION": on_confirm_location,
         "ASK_NAME": on_ask_name,
         "READY": on_ready,
+        "FOOD_MENU": on_food_menu,
+        "FOOD_QTY": on_food_qty,
+        "FOOD_CART": on_food_cart,
+        "FOOD_CONFIRM": on_food_confirm,
+        "AWAIT_PAYMENT": on_await_payment,
     }.get(ctx.state, on_ask_location)
     await handler(ctx, m)
 
 
-# ---------- state handlers ----------
+# =====================================================================
+# FREE TEXT / UNKNOWN INPUT: one place for everything the bot can't interpret.
+# Later, replace the body with AI parsing ("I want 2 dosas at Aluva").
+# =====================================================================
+async def handle_free_text(ctx: Ctx, m: dict):
+    await say(ctx, "Sorry, I didn't understand that. 🙏\nPlease use the options below.")
+    await resend_prompt(ctx)
+
+
+async def resend_prompt(ctx: Ctx):
+    s = ctx.state
+    if s == "READY":
+        await send_services(ctx, "What would you like to do?")
+    elif s == "FOOD_MENU":
+        await send_menu(ctx)
+    elif s == "FOOD_QTY":
+        await send_qty_prompt(ctx)
+    elif s == "FOOD_CART":
+        await send_cart(ctx)
+    elif s == "FOOD_CONFIRM":
+        await send_summary(ctx)
+    elif s == "AWAIT_PAYMENT":
+        await send_pay_buttons(ctx)
+    elif s == "CONFIRM_LOCATION":
+        await buttons(
+            ctx, f"Is 📍 *{ctx.context.get('place_label')}* correct?",
+            [("loc_yes", "Yes, correct"), ("loc_no", "No, change")],
+        )
+    elif s == "ASK_NAME":
+        await say(ctx, "What's your name?")
+    else:
+        await ask_location(ctx, "Please share your location or type your area.")
+
+
+# =====================================================================
+# ONBOARDING
+# =====================================================================
 async def on_ask_location(ctx: Ctx, m: dict):
     greeted = ctx.context.get("greeted")
 
-    # First "Hi": welcome + ask for location (US-03)
     if is_greeting(m) and not greeted:
         await go(ctx, "ASK_LOCATION", greeted=True)
         return await ask_location(
@@ -117,16 +195,14 @@ async def on_ask_location(ctx: Ctx, m: dict):
             "To find the nearest branch, please share your location "
             "using the button below, or type your area (e.g. Aluva).",
         )
-    if is_greeting(m):  # greeted already, just repeat the question
+    if is_greeting(m):
         return await ask_location(ctx, "Please share your location or type your area (e.g. Aluva).")
 
-    # Pin shared from WhatsApp (US-04)
     if m["lat"] is not None:
         lat, lng = m["lat"], m["lng"]
         label = m["text"] or await geo.reverse_geocode(lat, lng)
         return await _propose_location(ctx, label, lat, lng)
 
-    # Typed location (US-04)
     if m["kind"] == "text":
         result = await geo.geocode(m["text"])
         if not result:
@@ -166,7 +242,6 @@ async def _propose_location(ctx: Ctx, label: str, lat: float, lng: float, raw: s
     await go(ctx, "CONFIRM_LOCATION",
              address_id=str(addr["id"]), branch_id=str(branch["id"]),
              branch_name=branch["name"], place_label=label)
-    # US-05: confirm what the bot understood
     await buttons(
         ctx,
         f"I found your location as:\n📍 *{label}*\n\n"
@@ -178,7 +253,7 @@ async def _propose_location(ctx: Ctx, label: str, lat: float, lng: float, raw: s
 async def on_confirm_location(ctx: Ctx, m: dict):
     if m["button_id"] == "loc_yes":
         await db.confirm_address(ctx.context["address_id"], ctx.customer["id"])
-        await go(ctx, "ASK_NAME")
+        await go(ctx, "ASK_NAME", cart={})
         hint = ctx.context.get("profile_name")
         extra = f" (your WhatsApp name is {hint})" if hint else ""
         return await say(ctx, f"Great! 🙌 What's your name?{extra}")
@@ -187,11 +262,7 @@ async def on_confirm_location(ctx: Ctx, m: dict):
         await go(ctx, "ASK_LOCATION")
         return await ask_location(ctx, "No problem. Please share your location again or type your area.")
 
-    # anything else: re-ask
-    await buttons(
-        ctx, f"Is 📍 *{ctx.context.get('place_label')}* correct?",
-        [("loc_yes", "Yes, correct"), ("loc_no", "No, change")],
-    )
+    await handle_free_text(ctx, m)
 
 
 async def on_ask_name(ctx: Ctx, m: dict):
@@ -200,36 +271,383 @@ async def on_ask_name(ctx: Ctx, m: dict):
         return await say(ctx, "Please type your name (2 to 60 characters).")
     name = name.title()
 
-    # English only for now; consent is recorded here (US-69)
     await db.update_customer(
         ctx.customer["id"],
         name=name,
         preferred_language="en",
-        consent_given_at=datetime.now(timezone.utc),
+        consent_given_at=datetime.now(timezone.utc),  # US-69
     )
     ctx.customer["name"] = name
     await go(ctx, "READY")
-    await buttons(
+    await send_services(
         ctx,
         f"You're all set, {name}! ✅\n"
         f"Branch: *{ctx.context.get('branch_name', 'your branch')}*\n\n"
         "What would you like to do?\n\n"
         "_By chatting with us you agree to receive order and booking updates here._",
-        SERVICES,
     )
 
 
+# =====================================================================
+# SERVICES
+# =====================================================================
+async def send_services(ctx: Ctx, text: str):
+    await buttons(ctx, text, SERVICES)
+
+
 async def on_ready(ctx: Ctx, m: dict):
-    # Returning customer: remembered from the database, show services again.
     if is_greeting(m):
-        return await buttons(
+        return await send_services(
             ctx,
             f"Welcome back, {ctx.customer['name']}! 😊\n"
             f"Branch: *{ctx.context.get('branch_name', 'your branch')}*\n\n"
             "What would you like to do?",
-            SERVICES,
         )
 
-    # Service buttons (svc_food / svc_hotel / svc_auditorium) and free text land here.
-    # Service logic is not built yet.
-    await say(ctx, "Thanks! This option is coming in the next step.")
+    if m["button_id"] == "svc_food":
+        return await start_food(ctx)
+
+    if m["button_id"] in ("svc_hotel", "svc_auditorium"):
+        return await send_services(ctx, "That service is coming soon 🚧\nPlease choose another option:")
+
+    await handle_free_text(ctx, m)
+
+
+# =====================================================================
+# FOOD: menu -> qty -> cart
+# =====================================================================
+def calc_subtotal(cart: dict) -> float:
+    return sum(i["price"] * i["qty"] for i in cart.values())
+
+
+def calc_prep_time(cart: dict) -> int:
+    """Prep time adds up with quantity: each unit adds its prep time."""
+    return sum(i["prep"] * i["qty"] for i in cart.values())
+
+
+def price_cart(cart: dict) -> dict:
+    subtotal = round(calc_subtotal(cart), 2)
+    fee = round(settings.DELIVERY_FEE, 2)
+    tax = round(subtotal * settings.TAX_PERCENT / 100, 2)
+    return {
+        "subtotal": subtotal, "fee": fee, "tax": tax,
+        "total": round(subtotal + fee + tax, 2), "prep": calc_prep_time(cart),
+    }
+
+
+def cart_text(cart: dict) -> str:
+    lines = ["🛒 *Your cart*", ""]
+    for i in cart.values():
+        lines.append(f"{i['qty']} × {i['name']}: {inr(i['price'] * i['qty'])} ({i['prep'] * i['qty']} min)")
+    lines += [
+        "",
+        f"Subtotal: *{inr(calc_subtotal(cart))}*",
+        f"⏱ Estimated preparation time: *{calc_prep_time(cart)} min*",
+    ]
+    return "\n".join(lines)
+
+
+async def start_food(ctx: Ctx):
+    branch_id = ctx.context.get("branch_id") or await db.get_default_branch_id(ctx.customer["id"])
+    if not branch_id:
+        await go(ctx, "ASK_LOCATION")
+        return await ask_location(ctx, "Please share your location first so I can find your branch.")
+
+    updates = {"branch_id": str(branch_id), "cart": ctx.context.get("cart") or {}}
+    if not ctx.context.get("branch_name"):
+        branch = await db.get_branch(branch_id)
+        updates["branch_name"] = branch["name"] if branch else "your branch"
+
+    await go(ctx, "FOOD_MENU", **updates)
+    await send_menu(ctx)
+
+
+async def send_menu(ctx: Ctx):
+    items = await db.list_menu_items(ctx.context["branch_id"])
+    if not items:
+        await go(ctx, "READY")
+        return await send_services(
+            ctx, "Sorry, the menu isn't available right now. 😔\nPlease choose another option:"
+        )
+
+    rows = [{
+        "id": f"item_{i['id']}",
+        "title": i["name"][:24],
+        "description": (f"{inr(i['price'])} • {i['prep_time_min']} min"
+                        + (f" • {i['description']}" if i["description"] else ""))[:72],
+    } for i in items]
+
+    body = f"🍽️ Here's the menu at *{ctx.context.get('branch_name', 'your branch')}*.\nTap *View Menu* to pick an item."
+    cart = ctx.context.get("cart") or {}
+    if cart:
+        body += f"\n\n🛒 In cart: {sum(i['qty'] for i in cart.values())} item(s) • {inr(calc_subtotal(cart))}"
+    await send_list(ctx, body, "View Menu", rows)
+
+
+async def on_food_menu(ctx: Ctx, m: dict):
+    bid = m["button_id"] or ""
+    if bid.startswith("item_"):
+        item = await db.get_menu_item(bid.removeprefix("item_"), ctx.context["branch_id"])
+        if not item:
+            await say(ctx, "Sorry, that item is no longer available. 😔")
+            return await send_menu(ctx)
+        await go(ctx, "FOOD_QTY", selected_item={
+            "id": str(item["id"]),
+            "name": item["name"],
+            "price": float(item["price"]),
+            "prep": int(item["prep_time_min"]),
+        })
+        return await send_qty_prompt(ctx)
+
+    await handle_free_text(ctx, m)
+
+
+async def send_qty_prompt(ctx: Ctx):
+    it = ctx.context["selected_item"]
+    await buttons(
+        ctx,
+        f"*{it['name']}*: {inr(it['price'])} • {it['prep']} min each\n\n"
+        f"How many would you like? Tap a button or type a number (1 to {MAX_QTY}).",
+        [("qty_1", "1"), ("qty_2", "2"), ("qty_3", "3")],
+    )
+
+
+async def on_food_qty(ctx: Ctx, m: dict):
+    qty = None
+    if (m["button_id"] or "").startswith("qty_"):
+        qty = int(m["button_id"].removeprefix("qty_"))
+    elif m["kind"] == "text" and re.fullmatch(r"\d{1,3}", m["text"]):
+        qty = int(m["text"])
+        if not 1 <= qty <= MAX_QTY:
+            await say(ctx, f"Please enter a quantity between 1 and {MAX_QTY}.")
+            return await send_qty_prompt(ctx)
+
+    if qty is None:
+        return await handle_free_text(ctx, m)
+
+    it = ctx.context["selected_item"]
+    cart = dict(ctx.context.get("cart") or {})
+    line = cart.get(it["id"]) or {**it, "qty": 0}
+    line["qty"] += qty
+    cart[it["id"]] = line
+
+    await go(ctx, "FOOD_CART", cart=cart, selected_item=None)
+    await send_cart(ctx)
+
+
+async def send_cart(ctx: Ctx):
+    cart = ctx.context.get("cart") or {}
+    if not cart:
+        await go(ctx, "FOOD_MENU")
+        return await send_menu(ctx)
+    await buttons(
+        ctx,
+        cart_text(cart) + "\n\nWhat next?",
+        [("cart_add", "Add more items"), ("cart_checkout", "Checkout"), ("cart_clear", "Clear cart")],
+    )
+
+
+async def on_food_cart(ctx: Ctx, m: dict):
+    bid = m["button_id"]
+
+    if bid == "cart_add":
+        await go(ctx, "FOOD_MENU")
+        return await send_menu(ctx)
+
+    if bid == "cart_clear":
+        await go(ctx, "FOOD_MENU", cart={})
+        await say(ctx, "Cart cleared. 🗑️")
+        return await send_menu(ctx)
+
+    if bid == "cart_checkout":
+        await go(ctx, "FOOD_CONFIRM")
+        return await send_summary(ctx)
+
+    await handle_free_text(ctx, m)
+
+
+# =====================================================================
+# CHECKOUT: validate -> summary -> confirm -> QR
+# =====================================================================
+async def validate_cart(ctx: Ctx) -> tuple[dict, list[str]]:
+    """Re-checks every cart line against the live menu (US-17):
+    removes unavailable items and refreshes prices."""
+    cart = ctx.context.get("cart") or {}
+    rows = await db.get_menu_items_by_ids(ctx.context["branch_id"], list(cart.keys()))
+    by_id = {str(r["id"]): r for r in rows}
+
+    fresh, notes = {}, []
+    for iid, line in cart.items():
+        row = by_id.get(iid)
+        if not row:
+            notes.append(f"❌ {line['name']} is no longer available and was removed.")
+            continue
+        price = float(row["price"])
+        if price != line["price"]:
+            notes.append(f"ℹ️ The price of {line['name']} is now {inr(price)}.")
+        fresh[iid] = {**line, "name": row["name"], "price": price, "prep": int(row["prep_time_min"])}
+    return fresh, notes
+
+
+async def send_summary(ctx: Ctx):
+    cart, notes = await validate_cart(ctx)
+    if notes:
+        await say(ctx, "\n".join(notes))
+    if not cart:
+        await go(ctx, "FOOD_MENU", cart={})
+        return await send_menu(ctx)
+
+    addr = await db.get_default_address(ctx.customer["id"])
+    if not addr:
+        await go(ctx, "ASK_LOCATION")
+        return await ask_location(ctx, "Please share your delivery location first.")
+
+    await go(ctx, "FOOD_CONFIRM", cart=cart)
+    p = price_cart(cart)
+
+    lines = ["🧾 *Order summary*", ""]
+    for i in cart.values():
+        lines.append(f"{i['qty']} × {i['name']}: {inr(i['price'] * i['qty'])}")
+    lines += [
+        "",
+        f"Subtotal: {inr(p['subtotal'])}",
+        f"Delivery fee: {inr(p['fee'])}",
+        f"Tax ({settings.TAX_PERCENT:g}%): {inr(p['tax'])}",
+        f"*Total: {inr(p['total'])}*",
+        "",
+        f"⏱ Preparation time: {p['prep']} min",
+        f"📍 Delivering to: {addr['raw_text']}",
+    ]
+    await buttons(
+        ctx, "\n".join(lines),
+        [("ord_confirm", "Confirm & Pay"), ("ord_edit", "Edit cart"), ("ord_cancel", "Cancel")],
+    )
+
+
+async def on_food_confirm(ctx: Ctx, m: dict):
+    bid = m["button_id"]
+
+    if bid == "ord_confirm":
+        return await place_order(ctx)
+
+    if bid == "ord_edit":
+        await go(ctx, "FOOD_CART")
+        return await send_cart(ctx)
+
+    if bid == "ord_cancel":
+        await go(ctx, "READY", cart={})
+        return await send_services(ctx, "Order cancelled. What would you like to do?")
+
+    await handle_free_text(ctx, m)
+
+
+async def place_order(ctx: Ctx):
+    cart, notes = await validate_cart(ctx)
+    if notes or not cart:
+        # prices/availability changed since the summary was shown: show it again
+        await say(ctx, "\n".join(notes) if notes else "Your cart is empty.")
+        await go(ctx, "FOOD_CONFIRM", cart=cart)
+        return await send_summary(ctx)
+
+    addr = await db.get_default_address(ctx.customer["id"])
+    if not addr:
+        await go(ctx, "ASK_LOCATION")
+        return await ask_location(ctx, "Please share your delivery location first.")
+
+    order = await db.create_order(
+        business_id=ctx.business["id"],
+        branch_id=ctx.context["branch_id"],
+        customer_id=ctx.customer["id"],
+        address=addr,
+        items=cart,
+        totals=price_cart(cart),
+    )
+    await go(ctx, "AWAIT_PAYMENT", order_id=str(order["id"]), cart={})
+    await send_payment_qr(ctx, order)
+
+
+# =====================================================================
+# PAYMENT
+# =====================================================================
+async def send_payment_qr(ctx: Ctx, order):
+    png, caption = payments.build_payment_qr(order)
+    try:
+        media_id = await wa.upload_media(ctx.pnid, png)
+        resp = await wa.send_image(ctx.pnid, ctx.to, media_id, caption)
+        log.info("QR sent for order %s: %s", order["order_no"], resp)
+        await _log_out(ctx, resp, "image", caption)
+    except Exception:
+        log.exception("Could not send QR image for order %s", order["order_no"])
+        await say(ctx, caption + "\n\n(The QR image couldn't be loaded. You can pay manually "
+                                 "using the UPI ID above.)")
+    await send_pay_buttons(ctx)
+
+
+async def send_pay_buttons(ctx: Ctx):
+    await buttons(
+        ctx,
+        "After paying, tap *Check payment*. We'll also message you as soon as it's confirmed. ✅\n\n"
+        "_If you've already paid, please don't cancel._",
+        PAY_BUTTONS,
+    )
+
+
+def is_expired(order) -> bool:
+    age = datetime.now(timezone.utc) - order["created_at"]
+    return age.total_seconds() > settings.PAYMENT_WINDOW_MIN * 60
+
+
+async def on_await_payment(ctx: Ctx, m: dict):
+    order = await db.get_order(ctx.context.get("order_id"))
+    if not order:
+        await go(ctx, "READY", order_id=None, cart={})
+        return await send_services(ctx, "What would you like to do?")
+
+    # Already handled elsewhere (paid via admin, cancelled, expired)
+    if order["status"] != "PENDING_PAYMENT":
+        await go(ctx, "READY", order_id=None, cart={})
+        delivery = await db.get_delivery(order["id"])
+        return await say(ctx, orders.track_text(order, delivery))
+
+    if is_expired(order):
+        if await db.cancel_pending_order(order["id"], "EXPIRED"):
+            await go(ctx, "READY", order_id=None, cart={})
+            return await send_services(
+                ctx,
+                f"⌛ Order #{order['order_no']} expired because payment wasn't received "
+                f"within {settings.PAYMENT_WINDOW_MIN} minutes.\n"
+                "If you already paid, please contact us. Otherwise you can start a new order:",
+            )
+
+    bid = m["button_id"]
+
+    if bid == "pay_check":
+        await say(
+            ctx,
+            "⏳ We haven't received your payment yet. Confirmation can take a minute.\n"
+            "If you've already paid, we'll message you as soon as it's confirmed.",
+        )
+        return await send_pay_buttons(ctx)
+
+    if bid == "pay_resend":
+        return await send_payment_qr(ctx, order)
+
+    if bid == "pay_cancel":
+        if await db.cancel_pending_order(order["id"], "CANCELLED"):
+            await go(ctx, "READY", order_id=None, cart={})
+            return await send_services(ctx, f"Order #{order['order_no']} cancelled. What would you like to do?")
+        return await say(ctx, "Your payment just came through, so the order can't be cancelled here. ✅")
+
+    await handle_free_text(ctx, m)
+
+
+# =====================================================================
+# TRACKING
+# =====================================================================
+async def send_tracking(ctx: Ctx, order_id: str | None = None):
+    order = await db.get_order(order_id) if order_id else await db.get_latest_order(ctx.customer["id"])
+    # ownership check: customers can only see their own orders
+    if not order or str(order["customer_id"]) != str(ctx.customer["id"]):
+        return await say(ctx, "You don't have any orders to track yet. 🍽️")
+    delivery = await db.get_delivery(order["id"])
+    await say(ctx, orders.track_text(order, delivery))

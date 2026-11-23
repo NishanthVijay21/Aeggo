@@ -2,7 +2,7 @@
 import json
 import asyncpg
 from config import settings
-
+import secrets
 pool: asyncpg.Pool | None = None
 
 
@@ -145,3 +145,261 @@ async def log_message(conversation_id, wa_message_id, direction, msg_type, body,
         conversation_id, wa_message_id, direction, msg_type, body, payload,
     )
     return row is not None
+
+# ---------- menu ----------
+async def list_menu_items(branch_id):
+    # WhatsApp list messages allow max 10 rows
+    return await pool.fetch(
+        """
+        select * from menu_items
+        where branch_id = $1 and is_available
+        order by sort_order, name
+        limit 10
+        """,
+        branch_id,
+    )
+
+
+async def get_menu_item(item_id, branch_id):
+    """Returns None if the item doesn't exist, belongs to another branch, or is unavailable."""
+    return await pool.fetchrow(
+        "select * from menu_items where id = $1 and branch_id = $2 and is_available",
+        item_id, branch_id,
+    )
+
+
+async def get_default_branch_id(customer_id):
+    return await pool.fetchval(
+        """
+        select branch_id from customer_addresses
+        where customer_id = $1 and confirmed and branch_id is not null
+        order by is_default desc, created_at desc
+        limit 1
+        """,
+        customer_id,
+    )
+# ---------- menu / address helpers ----------
+async def get_menu_items_by_ids(branch_id, item_ids: list[str]):
+    if not item_ids:
+        return []
+    return await pool.fetch(
+        """
+        select * from menu_items
+        where branch_id = $1 and is_available and id = any($2::uuid[])
+        """,
+        branch_id, item_ids,
+    )
+
+
+async def get_default_address(customer_id):
+    return await pool.fetchrow(
+        """
+        select * from customer_addresses
+        where customer_id = $1 and confirmed
+        order by is_default desc, created_at desc
+        limit 1
+        """,
+        customer_id,
+    )
+
+
+# ---------- orders ----------
+async def create_order(*, business_id, branch_id, customer_id, address, items: dict, totals: dict):
+    """items = the cart dict {menu_item_id: {name, price, qty, prep}}"""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order = await conn.fetchrow(
+                """
+                insert into orders
+                    (business_id, branch_id, customer_id, address_id,
+                     delivery_address, delivery_lat, delivery_lng,
+                     subtotal, delivery_fee, tax, total, prep_time_min)
+                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                returning *
+                """,
+                business_id, branch_id, customer_id, address["id"],
+                address["raw_text"], address["latitude"], address["longitude"],
+                totals["subtotal"], totals["fee"], totals["tax"], totals["total"], totals["prep"],
+            )
+            await conn.executemany(
+                """
+                insert into order_items
+                    (order_id, menu_item_id, name, unit_price, qty, prep_time_min)
+                values ($1,$2,$3,$4,$5,$6)
+                """,
+                [(order["id"], iid, i["name"], i["price"], i["qty"], i["prep"])
+                 for iid, i in items.items()],
+            )
+            await conn.execute(
+                "insert into payments (order_id, amount) values ($1, $2)",
+                order["id"], totals["total"],
+            )
+            await conn.execute(
+                "insert into order_events (order_id, status) values ($1, 'PENDING_PAYMENT')",
+                order["id"],
+            )
+    return order
+
+
+async def get_order(order_id):
+    return await pool.fetchrow("select * from orders where id = $1", order_id)
+
+
+async def get_order_by_no(order_no: int):
+    return await pool.fetchrow("select * from orders where order_no = $1", order_no)
+
+
+async def get_latest_order(customer_id):
+    return await pool.fetchrow(
+        "select * from orders where customer_id = $1 order by created_at desc limit 1",
+        customer_id,
+    )
+
+
+async def get_delivery(order_id):
+    return await pool.fetchrow("select * from deliveries where order_id = $1", order_id)
+
+
+async def cancel_pending_order(order_id, new_status: str):
+    """CANCELLED or EXPIRED. Returns None if the order is no longer pending (e.g. just paid)."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                update orders set status = $2, updated_at = now()
+                where id = $1 and status = 'PENDING_PAYMENT' returning *
+                """,
+                order_id, new_status,
+            )
+            if row:
+                await conn.execute(
+                    "insert into order_events (order_id, status) values ($1, $2)",
+                    order_id, new_status,
+                )
+            return row
+
+
+async def mark_order_paid(order_id, provider_ref):
+    """Atomic and idempotent. A late payment on an EXPIRED order is still accepted
+    (the money has arrived). Returns None if the order can't move to PAID."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            order = await conn.fetchrow(
+                """
+                update orders set status = 'PAID', updated_at = now()
+                where id = $1 and status in ('PENDING_PAYMENT', 'EXPIRED')
+                returning *
+                """,
+                order_id,
+            )
+            if not order:
+                return None
+            await conn.execute(
+                """
+                update payments set status = 'SUCCESS', provider_ref = $2, paid_at = now()
+                where order_id = $1
+                """,
+                order_id, provider_ref,
+            )
+            await conn.execute(
+                "insert into order_events (order_id, status, note) values ($1, 'PAID', $2)",
+                order_id, provider_ref,
+            )
+            # the tracking link only exists once payment is confirmed
+            await conn.execute(
+                """
+                insert into deliveries (order_id, tracking_token) values ($1, $2)
+                on conflict (order_id) do nothing
+                """,
+                order_id, secrets.token_urlsafe(16),
+            )
+    return order
+
+
+async def update_order_status(order_id, expected: str, new_status: str,
+                              rider_name=None, rider_phone=None):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """
+                update orders set status = $3, updated_at = now()
+                where id = $1 and status = $2 returning *
+                """,
+                order_id, expected, new_status,
+            )
+            if not row:
+                return None
+            await conn.execute(
+                "insert into order_events (order_id, status) values ($1, $2)",
+                order_id, new_status,
+            )
+            if new_status == "OUT_FOR_DELIVERY":
+                await conn.execute(
+                    """
+                    update deliveries
+                    set rider_name = $2, rider_phone = $3, picked_up_at = now()
+                    where order_id = $1
+                    """,
+                    order_id, rider_name, rider_phone,
+                )
+            elif new_status == "DELIVERED":
+                await conn.execute(
+                    "update deliveries set delivered_at = now() where order_id = $1", order_id
+                )
+            return row
+
+
+async def set_rider_location(order_id, lat: float, lng: float):
+    return await pool.fetchrow(
+        """
+        update deliveries
+        set last_lat = $2, last_lng = $3, location_updated_at = now()
+        where order_id = $1 returning order_id
+        """,
+        order_id, lat, lng,
+    )
+
+
+async def get_tracking(token: str):
+    return await pool.fetchrow(
+        """
+        select o.order_no, o.status, o.prep_time_min,
+               d.rider_name, d.last_lat, d.last_lng, d.location_updated_at
+        from deliveries d join orders o on o.id = d.order_id
+        where d.tracking_token = $1
+        """,
+        token,
+    )
+
+
+async def get_order_contact(order_id):
+    """Everything needed to message the customer about an order, outside the webhook."""
+    return await pool.fetchrow(
+        """
+        select c.wa_phone, b.wa_phone_number_id,
+               (select id from conversations
+                where customer_id = o.customer_id
+                order by created_at desc limit 1) as conversation_id
+        from orders o
+        join customers c on c.id = o.customer_id
+        join businesses b on b.id = o.business_id
+        where o.id = $1
+        """,
+        order_id,
+    )
+
+
+async def reset_conversation_after_payment(customer_id):
+    """Moves a customer waiting on payment back to READY with an empty cart."""
+    await pool.execute(
+        """
+        update conversations
+        set state = 'READY',
+            context = context || '{"cart": {}, "order_id": null}'::jsonb,
+            last_message_at = now()
+        where id = (select id from conversations
+                    where customer_id = $1 order by created_at desc limit 1)
+          and state = 'AWAIT_PAYMENT'
+        """,
+        customer_id,
+    )
