@@ -7,7 +7,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-
+import ai
 import db
 import geo
 import orders
@@ -128,7 +128,19 @@ async def handle_message(business, wa_phone: str, msg: dict, profile_name: str |
     )
     if wants_track and ctx.state not in ("ASK_LOCATION", "CONFIRM_LOCATION", "ASK_NAME"):
         return await send_tracking(ctx, bid.removeprefix("track_") if bid.startswith("track_") else None)
-
+        # Scenario B: a full request typed in one message
+# Scenario B: a full request typed in one message
+    if (m["kind"] == "text" and not is_greeting(m)
+            and ctx.state in ("ASK_LOCATION", "READY", "FOOD_MENU", "FOOD_CART", "FOOD_CONFIRM")
+            and ai.looks_like_order(m["text"])):
+        if await handle_order_message(ctx, m):
+            return
+        if ctx.state == "ASK_LOCATION":
+            return await ask_location(
+                ctx,
+                "Sorry, I couldn't process your order right now. 🙏\n"
+                "Please share your location pin or type just your area (e.g. Petta, Ernakulam) first.",
+            )
     # From anywhere in the food flow, "Hi" or a service button goes back to services
     if ctx.state.startswith("FOOD_") and (is_greeting(m) or bid.startswith("svc_")):
         await go(ctx, "READY")
@@ -142,6 +154,7 @@ async def handle_message(business, wa_phone: str, msg: dict, profile_name: str |
         "FOOD_QTY": on_food_qty,
         "FOOD_CART": on_food_cart,
         "FOOD_CONFIRM": on_food_confirm,
+        "FOOD_PICK": on_food_pick,
         "AWAIT_PAYMENT": on_await_payment,
     }.get(ctx.state, on_ask_location)
     await handler(ctx, m)
@@ -170,6 +183,8 @@ async def resend_prompt(ctx: Ctx):
         await send_summary(ctx)
     elif s == "AWAIT_PAYMENT":
         await send_pay_buttons(ctx)
+    elif s == "FOOD_PICK":                  # <-- new
+        await send_menu(ctx)    
     elif s == "CONFIRM_LOCATION":
         await buttons(
             ctx, f"Is 📍 *{ctx.context.get('place_label')}* correct?",
@@ -253,6 +268,13 @@ async def _propose_location(ctx: Ctx, label: str, lat: float, lng: float, raw: s
 async def on_confirm_location(ctx: Ctx, m: dict):
     if m["button_id"] == "loc_yes":
         await db.confirm_address(ctx.context["address_id"], ctx.customer["id"])
+        if ctx.customer.get("name"):
+            await go(ctx, "READY", cart={})
+            pending = ctx.context.get("pending_request")
+            if pending:
+                await go(ctx, "READY", pending_request=None)
+                return await apply_order_request(ctx, pending["items"])
+            return await send_services(ctx, "Location saved ✅ What would you like to do?")
         await go(ctx, "ASK_NAME", cart={})
         hint = ctx.context.get("profile_name")
         extra = f" (your WhatsApp name is {hint})" if hint else ""
@@ -267,6 +289,9 @@ async def on_confirm_location(ctx: Ctx, m: dict):
 
 async def on_ask_name(ctx: Ctx, m: dict):
     name = (m["text"] or "").strip() if m["kind"] == "text" else ""
+    if ai.looks_like_order(name):
+        return await say(ctx, "Please type your name first, then I can take your order! 😊")
+    
     if not (2 <= len(name) <= 60):
         return await say(ctx, "Please type your name (2 to 60 characters).")
     name = name.title()
@@ -279,6 +304,12 @@ async def on_ask_name(ctx: Ctx, m: dict):
     )
     ctx.customer["name"] = name
     await go(ctx, "READY")
+    pending = ctx.context.get("pending_request")
+    if pending:
+        await go(ctx, "READY", pending_request=None)
+        return await apply_order_request(
+            ctx, pending["items"], intro=f"Thanks {name}! ✅ Here's your order:"
+        )
     await send_services(
         ctx,
         f"You're all set, {name}! ✅\n"
@@ -464,7 +495,194 @@ async def on_food_cart(ctx: Ctx, m: dict):
         return await send_summary(ctx)
 
     await handle_free_text(ctx, m)
+# =====================================================================
+# SCENARIO B: whole request in one message ("I want 2 dosas at Aluva")
+# =====================================================================
+async def handle_order_message(ctx: Ctx, m: dict) -> bool:
+    """Returns True if the message was handled as an order request."""
+    req = await ai.extract(m["text"])
+    if not req:
+        return False
+# 1. Save extracted name FIRST, before any early return
+    extracted_name = (req.get("customer_name") or "").strip()
+    if extracted_name and not ctx.customer.get("name") and 2 <= len(extracted_name) <= 60:
+        clean_name = extracted_name.title()
+        await db.update_customer(
+            ctx.customer["id"],
+            name=clean_name,
+            preferred_language="en",
+            consent_given_at=datetime.now(timezone.utc),
+        )
+        ctx.customer["name"] = clean_name
+        log.info("Saved extracted customer name: %s", clean_name)
 
+    intent = req.get("intent")
+    onboarded = bool(ctx.customer.get("name"))
+    intent = req.get("intent")
+    onboarded = bool(ctx.customer.get("name"))
+
+    if intent in ("hotel_booking", "auditorium_booking"):
+        if not onboarded:
+            return False
+        await send_services(ctx, "That service is coming soon 🚧\nPlease choose another option:")
+        return True
+
+    if intent != "food_order" or not req.get("items"):
+        return False
+
+    pending = {"items": req["items"]}
+    loc = (req.get("location_text") or "").strip()
+
+    if loc:                                   # place mentioned: confirm it first (US-05)
+        await go(ctx, ctx.state, pending_request=pending)
+        await locate_text(ctx, loc)
+        return True
+
+    if not onboarded:                         # new customer, no place given
+        await go(ctx, "ASK_LOCATION", pending_request=pending, greeted=True)
+        await ask_location(
+            ctx,
+            f"Welcome to {ctx.business['name']}! 👋 I've noted your order.\n\n"
+            "Where should we deliver it? Share your location with the button below, "
+            "or type your area.",
+        )
+        return True
+
+    await apply_order_request(ctx, pending["items"])
+    return True
+
+
+async def locate_text(ctx: Ctx, text: str):
+    result = await geo.geocode(text)
+    if not result:
+        await go(ctx, "ASK_LOCATION")
+        return await ask_location(
+            ctx,
+            f"I couldn't find *{text}*. 😕\nPlease share your location pin or type a nearby landmark.",
+        )
+    lat, lng, label = result
+    await _propose_location(ctx, label, lat, lng, raw=text)
+
+
+async def apply_order_request(ctx: Ctx, items: list[dict], intro: str = ""):
+    """Matches the requested items to the live menu, updates the cart and shows the summary."""
+    branch_id = ctx.context.get("branch_id") or await db.get_default_branch_id(ctx.customer["id"])
+    if not branch_id:
+        await go(ctx, "ASK_LOCATION", pending_request={"items": items})
+        return await ask_location(ctx, "Please share your location first so I can find your branch.")
+
+    updates = {"branch_id": str(branch_id)}
+    if not ctx.context.get("branch_name"):
+        branch = await db.get_branch(branch_id)
+        updates["branch_name"] = branch["name"] if branch else "your branch"
+    await go(ctx, ctx.state, **updates)
+
+    menu = await db.list_all_menu_items(branch_id)
+    cart = dict(ctx.context.get("cart") or {})
+    notes = [intro] if intro else []
+
+    for idx, req in enumerate(items):
+        name = (req.get("name") or "").strip()
+        qty = req.get("qty")
+        action = req.get("action") or "add"
+
+        # 1. REMOVE: match against items already in the cart
+        if action == "remove":
+            cart_rows = [{"id": k, "name": v["name"]} for k, v in cart.items()]
+            status, found = ai.match_item(name, cart_rows)
+            if status == "match":
+                iid = found[0]["id"]
+                if qty and qty < cart[iid]["qty"]:
+                    cart[iid]["qty"] -= qty
+                    notes.append(f"🗑️ Removed {qty} × {cart[iid]['name']} from your cart.")
+                else:
+                    removed = cart.pop(iid)
+                    notes.append(f"🗑️ Removed {removed['name']} from your cart.")
+            elif status == "ambiguous":
+                names = ", ".join(r["name"] for r in found)
+                notes.append(f"ℹ️ Multiple items in your cart match “{name}” ({names}). Please specify which one.")
+            else:
+                notes.append(f"ℹ️ I couldn't find “{name}” in your cart.")
+            continue
+
+        # 2. ADD / SET: match against the branch menu
+        status, found = ai.match_item(name, menu)
+
+        if status == "none":
+            notes.append(f"❌ I couldn't find “{name}” on the menu.")
+            continue
+
+        if status == "ambiguous":
+            await go(
+                ctx, "FOOD_PICK",
+                cart=cart,
+                pending_qty=qty or 1,
+                pending_action=action,
+                req_queue=items[idx + 1:],
+            )
+            if notes:
+                await say(ctx, "\n".join(notes))
+            rows = [{
+                "id": f"item_{i['id']}",
+                "title": i["name"][:24],
+                "description": f"{inr(i['price'])} • {i['prep_time_min']} min"[:72],
+            } for i in found]
+            return await send_list(ctx, f"Which one did you mean by “{name}”?", "Choose", rows)
+
+        it = found[0]
+        if not qty:
+            notes.append(f"ℹ️ You didn't say how many {it['name']}, so I set it to 1.")
+            qty = 1
+        if qty > MAX_QTY:
+            notes.append(f"ℹ️ The maximum is {MAX_QTY} per item, so I set {it['name']} to {MAX_QTY}.")
+            qty = MAX_QTY
+
+        iid = str(it["id"])
+        line = cart.get(iid) or {
+            "id": iid, "name": it["name"], "price": float(it["price"]),
+            "prep": int(it["prep_time_min"]), "qty": 0,
+        }
+        line["qty"] = qty if action == "set" else min(line["qty"] + qty, MAX_QTY)
+        cart[iid] = line
+
+    if not cart:
+        await go(ctx, "FOOD_MENU", cart={})
+        await say(ctx, "\n".join(notes) or "Your cart is now empty.")
+        return await send_menu(ctx)
+
+    await go(ctx, "FOOD_CONFIRM", cart=cart, pending_qty=None, pending_action=None, req_queue=[])
+    if notes:
+        await say(ctx, "\n".join(notes))
+    await send_summary(ctx)
+
+
+async def on_food_pick(ctx: Ctx, m: dict):
+    """Customer chose one option from the 'Which one did you mean?' list."""
+    bid = m["button_id"] or ""
+    if not bid.startswith("item_"):
+        return await handle_free_text(ctx, m)
+
+    item = await db.get_menu_item(bid.removeprefix("item_"), ctx.context["branch_id"])
+    if not item:
+        await say(ctx, "Sorry, that item is no longer available. 😔")
+        return await send_menu(ctx)
+
+    iid = str(item["id"])
+    cart = dict(ctx.context.get("cart") or {})
+    line = cart.get(iid) or {
+        "id": iid, "name": item["name"], "price": float(item["price"]),
+        "prep": int(item["prep_time_min"]), "qty": 0,
+    }
+    pending_qty = int(ctx.context.get("pending_qty") or 1)
+    pending_action = ctx.context.get("pending_action") or "add"
+    line["qty"] = pending_qty if pending_action == "set" else min(line["qty"] + pending_qty, MAX_QTY)
+    cart[iid] = line
+
+    queue = ctx.context.get("req_queue") or []
+    await go(ctx, "FOOD_CONFIRM", cart=cart, pending_qty=None, pending_action=None, req_queue=[])
+    if queue:
+        return await apply_order_request(ctx, queue)
+    await send_summary(ctx)
 
 # =====================================================================
 # CHECKOUT: validate -> summary -> confirm -> QR

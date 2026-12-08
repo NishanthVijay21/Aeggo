@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     DELIVERY_FEE: float = 30.0         # placeholder
     TAX_PERCENT: float = 5.0           # placeholder
     PAYMENT_WINDOW_MIN: int = 15
-
+    GEMINI_API_KEY: str
+    LLM_MODEL: str = "gemini-4-hydrogen"
 
 settings = Settings()

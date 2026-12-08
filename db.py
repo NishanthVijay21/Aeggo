@@ -403,3 +403,8 @@ async def reset_conversation_after_payment(customer_id):
         """,
         customer_id,
     )
+async def list_all_menu_items(branch_id):
+    return await pool.fetch(
+        "select * from menu_items where branch_id = $1 and is_available order by sort_order, name",
+        branch_id,
+    )
