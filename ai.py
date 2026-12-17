@@ -49,7 +49,8 @@ class ExtractedRequest(BaseModel):
 
 ORDER_HINT = re.compile(
     r"\b(want|order|need|get|give|send|bring|deliver|buy|have|book|reserve|please|pls|"
-    r"remove|delete|replace|instead|change|add|more|less|fewer|only|cancel|make it|without|no|",
+    r"remove|delete|drop|cancel|skip|change|replace|swap|instead|make|set|update|without|no|not|"
+    r"room|hotel|stay|night|nights)\b",
     re.I,
 )
 
@@ -70,9 +71,13 @@ async def extract(text: str) -> dict | None:
                     response_mime_type="application/json",
                     response_schema=ExtractedRequest,
                     temperature=0.0,
-                    max_output_tokens=400,
+                    max_output_tokens=1024,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
                 ),
             )
+            if not resp.text or not resp.text.strip():
+                reason = resp.candidates[0].finish_reason if resp.candidates else "NO_CANDIDATES"
+                raise ValueError(f"Empty response from model (finish_reason={reason})")
             data = json.loads(resp.text)
             break
         except errors.APIError as e:

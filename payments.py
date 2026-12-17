@@ -45,3 +45,43 @@ def build_payment_qr(order) -> tuple[bytes, str]:
         f"Valid for {settings.PAYMENT_WINDOW_MIN} minutes."
     )
     return png, caption
+def build_booking_qr(booking, title: str) -> tuple[bytes, str]:
+    """UPI QR for a room booking. Returns (png_bytes, caption)."""
+    params = {
+        "pa": settings.UPI_VPA,
+        "pn": settings.UPI_PAYEE_NAME,
+        "am": f"{float(booking['total']):.2f}",
+        "cu": "INR",
+        "tn": f"Booking {booking['booking_no']}",
+        "tr": f"BK{booking['booking_no']}",
+    }
+    png = make_qr_png("upi://pay?" + urlencode(params, quote_via=quote))
+    caption = (
+        f"🏨 *Room booking #{booking['booking_no']}*\n"
+        f"{title}\n"
+        f"Amount: *{inr(booking['total'])}*\n"
+        f"UPI ID: {settings.UPI_VPA}\n\n"
+        "Scan this QR with any UPI app (GPay, PhonePe, Paytm) to pay.\n"
+        f"Your room is held for {settings.PAYMENT_WINDOW_MIN} minutes."
+    )
+    return png, caption
+def build_hall_qr(booking, title: str) -> tuple[bytes, str]:
+    """UPI QR for an auditorium booking. Returns (png_bytes, caption)."""
+    params = {
+        "pa": settings.UPI_VPA,
+        "pn": settings.UPI_PAYEE_NAME,
+        "am": f"{float(booking['total']):.2f}",
+        "cu": "INR",
+        "tn": f"Hall booking {booking['booking_no']}",
+        "tr": f"AB{booking['booking_no']}",
+    }
+    png = make_qr_png("upi://pay?" + urlencode(params, quote_via=quote))
+    caption = (
+        f"🏛️ *Auditorium booking #{booking['booking_no']}*\n"
+        f"{title}\n"
+        f"Amount: *{inr(booking['total'])}*\n"
+        f"UPI ID: {settings.UPI_VPA}\n\n"
+        "Scan this QR with any UPI app (GPay, PhonePe, Paytm) to pay.\n"
+        f"Your hall is held for {settings.PAYMENT_WINDOW_MIN} minutes."
+    )
+    return png, caption

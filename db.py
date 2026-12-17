@@ -408,3 +408,388 @@ async def list_all_menu_items(branch_id):
         "select * from menu_items where branch_id = $1 and is_available order by sort_order, name",
         branch_id,
     )
+# ---------- hotel rooms ----------
+async def branch_has_rooms(branch_id) -> bool:
+    return bool(await pool.fetchval(
+        "select exists(select 1 from room_types where branch_id = $1 and is_active)", branch_id
+    ))
+
+
+async def list_available_rooms(branch_id, check_in, check_out, guests: int,
+                               hold_minutes: int, beds: int | None = None):
+    """Room types with rooms_left = total_rooms minus the busiest night in the stay.
+    Counts CONFIRMED bookings and unexpired PENDING_PAYMENT holds."""
+    return await pool.fetch(
+        """
+        select rt.*,
+               rt.total_rooms - coalesce((
+                   select max(c.cnt) from (
+                       select count(*) as cnt
+                       from generate_series($2::date, $3::date - 1, interval '1 day') as g(night)
+                       join room_bookings rb
+                         on rb.room_type_id = rt.id
+                        and rb.check_in <= g.night::date
+                        and rb.check_out > g.night::date
+                        and (rb.status = 'CONFIRMED'
+                             or (rb.status = 'PENDING_PAYMENT'
+                                 and rb.created_at > now() - make_interval(mins => $5)))
+                       group by g.night
+                   ) c
+               ), 0) as rooms_left
+        from room_types rt
+        where rt.branch_id = $1 and rt.is_active and rt.max_guests >= $4
+        and ($6::int is null or rt.bed_count = $6 or ($6::int >= 3 and rt.bed_count >= $6::int))
+        order by rt.price_per_night, rt.name
+        """,
+        branch_id, check_in, check_out, guests, hold_minutes,beds
+    )
+# ---------- room bookings ----------
+# Busiest night in a stay = how many rooms of this type are already taken.
+# Counts CONFIRMED bookings and unexpired payment holds, optionally ignoring one booking.
+_BUSIEST_SQL = """
+    select coalesce(max(c.cnt), 0) from (
+        select count(*) as cnt
+        from generate_series($2::date, $3::date - 1, interval '1 day') as g(night)
+        join room_bookings rb
+          on rb.room_type_id = $1
+         and rb.check_in <= g.night::date
+         and rb.check_out > g.night::date
+         and (rb.status = 'CONFIRMED'
+              or (rb.status = 'PENDING_PAYMENT'
+                  and rb.created_at > now() - make_interval(mins => $4::int)))
+         and ($5::uuid is null or rb.id <> $5::uuid)
+        group by g.night
+    ) c
+"""
+
+
+async def create_room_booking(*, business_id, branch_id, customer_id, room_type_id,
+                              check_in, check_out, guests: int, totals: dict, hold_minutes: int):
+    """Creates a PENDING_PAYMENT booking (the hold). Returns None if the room was just taken.
+    Locking the room type row makes two customers booking at once safe."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rt = await conn.fetchrow(
+                "select total_rooms from room_types where id = $1 for update", room_type_id
+            )
+            if not rt:
+                return None
+            busiest = await conn.fetchval(_BUSIEST_SQL, room_type_id, check_in, check_out,
+                                          hold_minutes, None)
+            if busiest >= rt["total_rooms"]:
+                return None
+            return await conn.fetchrow(
+                """
+                insert into room_bookings
+                    (business_id, branch_id, customer_id, room_type_id,
+                     check_in, check_out, guests, subtotal, tax, total)
+                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                returning *
+                """,
+                business_id, branch_id, customer_id, room_type_id, check_in, check_out,
+                guests, totals["subtotal"], totals["tax"], totals["total"],
+            )
+
+
+async def mark_room_booking_paid(booking_id, provider_ref, hold_minutes: int):
+    """Returns (booking, None) on success, or (None, reason):
+    not_found | already_paid | cancelled | room_taken.
+    Re-checks capacity, because a hold that lapsed may have been given to someone else."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            b = await conn.fetchrow("select * from room_bookings where id = $1 for update", booking_id)
+            if not b:
+                return None, "not_found"
+            if b["status"] == "CONFIRMED":
+                return None, "already_paid"
+            if b["status"] == "CANCELLED":
+                return None, "cancelled"
+            rt = await conn.fetchrow(
+                "select total_rooms from room_types where id = $1 for update", b["room_type_id"]
+            )
+            busiest = await conn.fetchval(_BUSIEST_SQL, b["room_type_id"], b["check_in"],
+                                          b["check_out"], hold_minutes, b["id"])
+            if busiest >= rt["total_rooms"]:
+                return None, "room_taken"
+            row = await conn.fetchrow(
+                """
+                update room_bookings
+                set status = 'CONFIRMED', payment_ref = $2, paid_at = now(), updated_at = now()
+                where id = $1 returning *
+                """,
+                booking_id, provider_ref,
+            )
+            return row, None
+
+
+async def cancel_pending_room_booking(booking_id, new_status: str):
+    """CANCELLED or EXPIRED. Returns None if it is no longer pending (e.g. just paid)."""
+    return await pool.fetchrow(
+        """
+        update room_bookings set status = $2, updated_at = now()
+        where id = $1 and status = 'PENDING_PAYMENT' returning *
+        """,
+        booking_id, new_status,
+    )
+
+
+async def get_room_booking(booking_id):
+    return await pool.fetchrow("select * from room_bookings where id = $1", booking_id)
+
+
+async def get_room_booking_by_no(booking_no: int):
+    return await pool.fetchrow("select * from room_bookings where booking_no = $1", booking_no)
+
+
+async def get_room_type(room_type_id):
+    return await pool.fetchrow("select * from room_types where id = $1", room_type_id)
+
+
+async def get_customer_by_id(customer_id):
+    return await pool.fetchrow("select * from customers where id = $1", customer_id)
+
+
+async def list_customer_room_bookings(customer_id, hold_minutes: int):
+    """Confirmed bookings plus pending ones that are still inside the payment window."""
+    return await pool.fetch(
+        """
+        select rb.*, rt.name as room_name, 'room' as kind
+        from room_bookings rb join room_types rt on rt.id = rb.room_type_id
+        where rb.customer_id = $1
+          and (rb.status = 'CONFIRMED'
+               or (rb.status = 'PENDING_PAYMENT'
+                   and rb.created_at > now() - make_interval(mins => $2::int)))
+        order by rb.created_at desc
+        limit 10
+        """,
+        customer_id, hold_minutes,
+    )
+
+
+async def get_booking_contact(booking_id):
+    """Everything needed to message the customer outside the webhook."""
+    return await pool.fetchrow(
+        """
+        select c.wa_phone, b.wa_phone_number_id,
+               (select id from conversations
+                where customer_id = rb.customer_id
+                order by created_at desc limit 1) as conversation_id
+        from room_bookings rb
+        join customers c on c.id = rb.customer_id
+        join businesses b on b.id = rb.business_id
+        where rb.id = $1
+        """,
+        booking_id,
+    )
+
+
+async def reset_conversation_after_room_payment(customer_id):
+    """Moves a customer who was waiting on the QR back to READY."""
+    await pool.execute(
+        """
+        update conversations
+        set state = 'READY',
+            context = context || '{"stay": {}}'::jsonb,
+            last_message_at = now()
+        where id = (select id from conversations
+                    where customer_id = $1 order by created_at desc limit 1)
+          and state = 'HOTEL_PAY'
+        """,
+        customer_id,
+    )
+# ---------- auditorium ----------
+async def branch_has_halls(branch_id) -> bool:
+    return bool(await pool.fetchval(
+        "select exists(select 1 from auditoriums where branch_id = $1 and is_active)", branch_id
+    ))
+
+
+async def list_available_halls(branch_id, event_date, slot: str, guests: int, hold_minutes: int):
+    """Halls that fit the headcount and have no conflicting booking.
+    Morning conflicts with Morning and Full Day, Evening with Evening and Full Day,
+    Full Day with everything. Counts CONFIRMED bookings and unexpired payment holds."""
+    return await pool.fetch(
+        """
+        select a.* from auditoriums a
+        where a.branch_id = $1 and a.is_active and a.capacity >= $4::int
+          and not exists (
+              select 1 from auditorium_bookings ab
+              where ab.auditorium_id = a.id
+                and ab.event_date = $2::date
+                and (ab.slot = $3::text or ab.slot = 'FULL_DAY' or $3::text = 'FULL_DAY')
+                and (ab.status = 'CONFIRMED'
+                     or (ab.status = 'PENDING_PAYMENT'
+                         and ab.created_at > now() - make_interval(mins => $5::int)))
+          )
+        order by a.capacity
+        """,
+        branch_id, event_date, slot, guests, hold_minutes,
+    )
+# ---------- auditorium bookings ----------
+# How many active bookings clash with this hall/date/slot.
+# Morning clashes with Morning + Full Day, Evening with Evening + Full Day, Full Day with all.
+_HALL_CONFLICT_SQL = """
+    select count(*) from auditorium_bookings ab
+    where ab.auditorium_id = $1
+      and ab.event_date = $2::date
+      and (ab.slot = $3::text or ab.slot = 'FULL_DAY' or $3::text = 'FULL_DAY')
+      and (ab.status = 'CONFIRMED'
+           or (ab.status = 'PENDING_PAYMENT'
+               and ab.created_at > now() - make_interval(mins => $4::int)))
+      and ($5::uuid is null or ab.id <> $5::uuid)
+"""
+
+
+async def create_hall_booking(*, business_id, branch_id, customer_id, auditorium_id, event_date,
+                              slot: str, guests: int, event_type: str, event_name,
+                              totals: dict, hold_minutes: int):
+    """Creates a PENDING_PAYMENT booking (the hold). Returns None if the hall was just taken.
+    Locking the hall row makes two customers booking at once safe."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            hall = await conn.fetchrow(
+                "select capacity from auditoriums where id = $1 for update", auditorium_id
+            )
+            if not hall or guests > hall["capacity"]:
+                return None
+            clashes = await conn.fetchval(_HALL_CONFLICT_SQL, auditorium_id, event_date,
+                                          slot, hold_minutes, None)
+            if clashes:
+                return None
+            return await conn.fetchrow(
+                """
+                insert into auditorium_bookings
+                    (business_id, branch_id, customer_id, auditorium_id, event_date, slot,
+                     guests, event_type, event_name, subtotal, tax, total)
+                values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                returning *
+                """,
+                business_id, branch_id, customer_id, auditorium_id, event_date, slot,
+                guests, event_type, event_name, totals["rent"], totals["tax"], totals["total"],
+            )
+
+
+async def mark_hall_booking_paid(booking_id, provider_ref, hold_minutes: int):
+    """Returns (booking, None) on success, or (None, reason):
+    not_found | already_paid | cancelled | hall_taken.
+    Re-checks for clashes, because a hold that lapsed may have been given to someone else."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            b = await conn.fetchrow(
+                "select * from auditorium_bookings where id = $1 for update", booking_id
+            )
+            if not b:
+                return None, "not_found"
+            if b["status"] == "CONFIRMED":
+                return None, "already_paid"
+            if b["status"] == "CANCELLED":
+                return None, "cancelled"
+            await conn.execute("select 1 from auditoriums where id = $1 for update", b["auditorium_id"])
+            clashes = await conn.fetchval(_HALL_CONFLICT_SQL, b["auditorium_id"], b["event_date"],
+                                          b["slot"], hold_minutes, b["id"])
+            if clashes:
+                return None, "hall_taken"
+            row = await conn.fetchrow(
+                """
+                update auditorium_bookings
+                set status = 'CONFIRMED', payment_ref = $2, paid_at = now(), updated_at = now()
+                where id = $1 returning *
+                """,
+                booking_id, provider_ref,
+            )
+            return row, None
+
+
+async def cancel_pending_hall_booking(booking_id, new_status: str):
+    """CANCELLED or EXPIRED. Returns None if it is no longer pending (e.g. just paid)."""
+    return await pool.fetchrow(
+        """
+        update auditorium_bookings set status = $2, updated_at = now()
+        where id = $1 and status = 'PENDING_PAYMENT' returning *
+        """,
+        booking_id, new_status,
+    )
+
+
+async def get_hall_booking(booking_id):
+    return await pool.fetchrow("select * from auditorium_bookings where id = $1", booking_id)
+
+
+async def get_hall_booking_by_no(booking_no: int):
+    return await pool.fetchrow("select * from auditorium_bookings where booking_no = $1", booking_no)
+
+
+async def get_auditorium(auditorium_id):
+    return await pool.fetchrow("select * from auditoriums where id = $1", auditorium_id)
+
+
+async def list_customer_hall_bookings(customer_id, hold_minutes: int):
+    """Confirmed bookings plus pending ones that are still inside the payment window."""
+    return await pool.fetch(
+        """
+        select ab.*, a.name as hall_name, 'hall' as kind
+        from auditorium_bookings ab join auditoriums a on a.id = ab.auditorium_id
+        where ab.customer_id = $1
+          and (ab.status = 'CONFIRMED'
+               or (ab.status = 'PENDING_PAYMENT'
+                   and ab.created_at > now() - make_interval(mins => $2::int)))
+        order by ab.created_at desc
+        limit 10
+        """,
+        customer_id, hold_minutes,
+    )
+
+
+async def get_hall_booking_contact(booking_id):
+    return await pool.fetchrow(
+        """
+        select c.wa_phone, b.wa_phone_number_id,
+               (select id from conversations
+                where customer_id = ab.customer_id
+                order by created_at desc limit 1) as conversation_id
+        from auditorium_bookings ab
+        join customers c on c.id = ab.customer_id
+        join businesses b on b.id = ab.business_id
+        where ab.id = $1
+        """,
+        booking_id,
+    )
+
+
+async def reset_conversation_after_hall_payment(customer_id):
+    """Moves a customer who was waiting on the QR back to READY."""
+    await pool.execute(
+        """
+        update conversations
+        set state = 'READY',
+            context = context || '{"aud": {}}'::jsonb,
+            last_message_at = now()
+        where id = (select id from conversations
+                    where customer_id = $1 order by created_at desc limit 1)
+          and state = 'AUD_PAY'
+        """,
+        customer_id,
+    )
+# ---------- food orders (customer history) ----------
+async def list_customer_orders(customer_id, hold_minutes: int):
+    """Paid/active orders plus pending ones still inside the payment window.
+    Cancelled and expired orders are left out."""
+    return await pool.fetch(
+        """
+        select o.*, 'order' as kind
+        from orders o
+        where o.customer_id = $1
+          and (o.status not in ('PENDING_PAYMENT', 'CANCELLED', 'EXPIRED')
+               or (o.status = 'PENDING_PAYMENT'
+                   and o.created_at > now() - make_interval(mins => $2::int)))
+        order by o.created_at desc
+        limit 10
+        """,
+        customer_id, hold_minutes,
+    )
+
+
+async def get_order_items(order_id):
+    return await pool.fetch(
+        "select * from order_items where order_id = $1 order by name", order_id
+    )

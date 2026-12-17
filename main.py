@@ -2,7 +2,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-
+import bookings
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel
@@ -112,6 +112,23 @@ async def mark_paid(order_no: int, body: PaidIn = PaidIn()):
     orders.confirm_payment() the same way."""
     try:
         changed = await orders.confirm_payment(order_no, body.provider_ref)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "changed": changed}
+@app.post("/admin/bookings/{booking_no}/mark-paid", dependencies=[Depends(require_key)])
+async def mark_booking_paid(booking_no: int, body: PaidIn = PaidIn()):
+    """Cashier confirms a room booking's UPI payment arrived. A payment gateway webhook
+    would call bookings.confirm_room_payment() the same way."""
+    try:
+        changed = await bookings.confirm_room_payment(booking_no, body.provider_ref)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"ok": True, "changed": changed}
+@app.post("/admin/auditorium-bookings/{booking_no}/mark-paid", dependencies=[Depends(require_key)])
+async def mark_hall_paid(booking_no: int, body: PaidIn = PaidIn()):
+    """Cashier confirms an auditorium booking's UPI payment arrived."""
+    try:
+        changed = await bookings.confirm_hall_payment(booking_no, body.provider_ref)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return {"ok": True, "changed": changed}
